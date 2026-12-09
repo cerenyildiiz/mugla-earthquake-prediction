@@ -1,5 +1,7 @@
 # Predicting the Earthquake Magnitude Class in Muğla: Logistic Regression, PCA, Gradient Descent, Artificial Neural Network and Support Vector Machine 
 
+> Muğla, located in southwestern Türkiye, lies within one of the country's most seismically active regions, making it a relevant area for studying earthquake magnitude patterns.
+
 Logistic regression, PCA, gradient descent, artificial neural network
 and support vector machine applied to 666 earthquakes recorded in Muğla
 to predict whether an earthquake is strong (xm >= 5).
