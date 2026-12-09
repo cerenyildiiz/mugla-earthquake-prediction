@@ -1,0 +1,714 @@
+---
+title: "Predicting the Earthquake Magnitude Class in Muğla: Logistic Regression, PCA, Gradient Descent, Artificial Neural Network and Support Vector Machine"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    latex_engine: pdflatex
+    highlight: tango
+documentclass: scrartcl
+classoption: a4paper
+geometry: margin=2.4cm
+lof: true
+lot: true
+header-includes:
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\},fontsize=\footnotesize}
+  - \usepackage{etoolbox}
+  - \AtBeginEnvironment{verbatim}{\footnotesize}
+  - \setlength{\parskip}{4pt}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, comment = "", warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.width = 6.3, fig.height = 4, fig.pos = "H")
+options(width = 84, digits = 5)
+library(caret); library(e1071); library(car); library(pROC); library(reshape2)
+library(ggplot2); library(ggthemes); library(ggpubr); library(patchwork); library(scales)
+library(factoextra); library(effects); library(knitr); library(kableExtra)
+set.seed(412)
+
+# colours used in all figures
+pal  <- c("Weak" = "#3A6F8F", "Strong" = "#8B2F2F")
+theme_set(theme_hc(base_size = 11) +
+          theme(legend.position = "bottom", axis.title.y = element_text(angle = 90, vjust = 0.5)))
+
+fmt <- function(x, d = 4) formatC(x, format = "f", digits = d)
+kt  <- function(d, cap, ...) {
+  kable(d, booktabs = TRUE, caption = cap, align = "c", row.names = FALSE, ...) %>%
+    kable_styling(latex_options = "hold_position", position = "center", font_size = 9)
+}
+```
+
+\newpage
+
+# Abstract {-}
+
+The aim of this study is to predict whether an earthquake recorded in Muğla is a strong earthquake (`mg = 1`, maximum magnitude of at least 5) or not (`mg = 0`). Five classification approaches are applied to the same training and test data: logistic regression, logistic regression on principal components, a logistic model estimated by gradient descent, a feed-forward artificial neural network with two hidden layers and a support vector machine with a radial kernel. The methods are compared with the error rate, accuracy, specificity, sensitivity and the area under the ROC curve. Only 35 of the 666 earthquakes (5.3%) are strong, and the response is defined directly from the variable `xm`, which is the largest of the five magnitude measures. For this reason the ordinary logistic regression suffers from complete separation, and a second analysis without `xm` is also given.
+
+# Introduction
+
+## Background
+
+Earthquakes are usually described by several magnitude scales (duration, Richter, surface wave, body wave and moment magnitude). Different scales can give different values for the same event, and an earthquake is often called *strong* when its largest magnitude reaches a given limit. Muğla is located in one of the most active seismic regions of Turkey, so a classification of its earthquakes into strong and weak events is a natural and practical question.
+
+## Objective
+
+The objective is to build and compare statistical learning models that classify the earthquakes of the data set `muglahw2` into two classes, and to discuss the problems that appear because of the special structure of the data (a rare positive class, a response defined from a predictor, and strongly related time variables).
+
+## Outline
+
+Section 2 describes the data. Section 3 contains the exploratory data analysis. The methods are summarised in Section 4. Section 5 gives the results of the five models, a comparison and an additional analysis without `xm`. Section 6 gives the conclusions.
+
+# Data
+
+## The Muğla earthquake data set
+
+The data set contains 666 earthquakes recorded in Muğla and 23 variables. The data are read with the following code (the file `muglahw2.txt` has to be in the working directory).
+
+```{r data}
+df <- read.table("muglahw2.txt", header = TRUE)
+dim(df)
+str(df[, c("id", "dist", "depth", "xm", "md", "richter", "mw", "ms", "mb", "mg", "year", "day_diff", "dir")])
+```
+
+The variables used in this study are described in the table below. Location names (`country`, `city`, `area`, `dirname`), the date and time as text (`date`, `time`) and the day and month are not used as numeric predictors.
+
+```{r vartab, echo=FALSE}
+vt <- data.frame(
+  Variable = c("id", "lat, long", "dist", "depth", "xm", "md, richter, mw, ms, mb", "mg", "year", "day_diff", "dir"),
+  Description = c("Date code of the earthquake, rounded to the decade (only 11 different values)",
+                  "Latitude and longitude of the epicentre",
+                  "Distance variable given in the data file",
+                  "Depth of the earthquake (km)",
+                  "Largest of the five magnitude measures",
+                  "Duration, Richter, moment, surface wave and body wave magnitude (0 = not measured)",
+                  "Response: 1 if xm >= 5 (strong), 0 otherwise",
+                  "Year of the earthquake",
+                  "Days since 1 May 1920",
+                  "Numeric code of the direction (1 north, 2 east, 3 south, 4 west)"))
+kt(vt, "Variables of the data set") %>% column_spec(2, width = "10cm")
+```
+
+The variable `xm` is exactly the maximum of the five magnitude measures, and `mg` is defined from it:
+
+```{r xmdef}
+mx <- apply(df[, c("md", "richter", "mw", "ms", "mb")], 1, max, na.rm = TRUE)
+all(df$xm == mx)
+all((df$xm >= 5) == (df$mg == 1))
+```
+
+Both statements are `TRUE`. This means that the response `mg` is a deterministic function of the magnitude variables, and the classification problem is very easy if these variables are used. This fact is important for the interpretation of all results below.
+
+## Response variable and missing values
+
+```{r resp}
+table(df$mg)
+round(prop.table(table(df$mg)), 4)
+colSums(is.na(df))[colSums(is.na(df)) > 0]
+```
+
+There are 631 weak and only 35 strong earthquakes, so the data are highly imbalanced: a rule that always predicts "weak" is already `r fmt(mean(df$mg == 0), 3)` accurate. For this reason, the sensitivity (the rate of detected strong earthquakes) is as important as the accuracy in this study. The only variable with missing values is `mw`, which is missing for `r sum(is.na(df$mw))` of the `r nrow(df)` earthquakes.
+
+# Exploratory Data Analysis
+
+## Variable screening
+
+The relationship between each numeric candidate predictor and the binary response is measured with the point-biserial correlation, which is the Pearson correlation between a numeric variable and a 0/1 variable. Variables with an absolute correlation larger than 0.1 are kept.
+
+```{r screen}
+cands <- c("id", "lat", "long", "dist", "depth", "xm", "md", "richter", "mw", "ms", "mb",
+           "day", "month", "year", "day_diff", "dir")
+cor_tab <- do.call(rbind, lapply(cands, function(v) {
+  ok <- !is.na(df[[v]])
+  ct <- cor.test(df[[v]][ok], df$mg[ok])
+  data.frame(Variable = v, r = unname(ct$estimate), p = ct$p.value, n = sum(ok),
+             Kept = abs(ct$estimate) > 0.1)
+}))
+kt(data.frame(Variable = cor_tab$Variable, r = fmt(cor_tab$r, 3),
+              `p-value` = ifelse(cor_tab$p < 0.001, "<0.001", fmt(cor_tab$p, 3)),
+              n = cor_tab$n, Kept = ifelse(cor_tab$Kept, "Yes", "No"), check.names = FALSE),
+   "Point-biserial correlation of the candidate predictors with mg")
+```
+
+```{r screenplot, fig.cap="Absolute point-biserial correlation of each variable with mg. The dashed line is the 0.1 limit.", fig.height=3.8}
+cd <- cor_tab
+cd$Variable <- factor(cd$Variable, levels = cd$Variable[order(abs(cd$r))])
+ggplot(cd, aes(x = abs(r), y = Variable, color = Kept)) +
+  geom_segment(aes(x = 0, xend = abs(r), yend = Variable), linewidth = 1) +
+  geom_point(size = 3) +
+  geom_vline(xintercept = 0.1, linetype = "dashed", color = "grey40") +
+  scale_color_manual(values = c("TRUE" = "#8B2F2F", "FALSE" = "grey65"), labels = c("Dropped", "Kept")) +
+  labs(x = "|point-biserial correlation|", y = NULL, color = NULL)
+```
+
+The magnitude variables (`xm`, `mw`, `ms`, `richter`, `mb`, `md`), the depth and the three time variables `id`, `year` and `day_diff` pass the limit. The negative sign of the time variables shows that the strong earthquakes are, on average, older records. The location variables (`lat`, `long`, `dist`), `day`, `month` and `dir` are practically uncorrelated with `mg` and are removed. Although `mw` passes the limit, it is missing for 83% of the earthquakes. If it were used, most of the data would have to be discarded, therefore `mw` is not used in the models. The final predictors are
+
+```{r sel}
+sel <- setdiff(cor_tab$Variable[cor_tab$Kept], "mw")
+sel
+```
+
+## Distribution of the predictors by class
+
+```{r boxes, fig.cap="Boxplots of the selected predictors (without id) for weak and strong earthquakes. For md, richter, ms and mb only the earthquakes for which the scale was measured (value > 0) are shown. Wilcoxon rank-sum test: **** p < 0.0001, *** p < 0.001, ** p < 0.01, * p < 0.05.", fig.height=5, fig.width=6.5}
+vars_b <- setdiff(sel, "id")            # id only codes the decade and is almost identical with year
+bd <- df[, vars_b]
+for (v in c("md", "richter", "ms", "mb")) bd[[v]][bd[[v]] == 0] <- NA   # 0 = scale not measured
+bx <- melt(cbind(bd, Class = factor(df$mg, labels = c("Weak", "Strong"))), id.vars = "Class")
+bx <- bx[!is.na(bx$value), ]
+ggboxplot(bx, x = "Class", y = "value", fill = "Class", palette = unname(pal), alpha = 0.55,
+          facet.by = "variable", scales = "free_y", nrow = 2, add = "jitter",
+          add.params = list(size = 0.6, alpha = 0.35, color = "grey25"), outlier.shape = NA,
+          ggtheme = theme_hc(base_size = 10)) +
+  stat_compare_means(method = "wilcox.test", label = "p.signif", label.x = 1.5, hide.ns = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  labs(x = NULL, y = NULL) + theme(legend.position = "none")
+```
+
+The variable `id` is not shown, because it only codes the decade of the earthquake (11 different values) and is almost identical with `year` (r = 0.984). For `md`, `richter`, `ms` and `mb` the value 0 means that the scale was not measured for that earthquake (for example, `ms` is 0 for 583 of the 631 weak earthquakes), so these zeros are removed in the figure. Among the measured values the strong earthquakes have clearly larger magnitudes (medians between 5.0 and 5.1, against 3.6 to 4.5 for the weak earthquakes). For `xm` the two groups do not overlap at all, because of the definition of `mg`. The strong earthquakes are also deeper, and they are older (smaller `year` and `day_diff`). All differences are statistically significant at the 5% level.
+
+```{r dens, fig.cap="Density of the depth and of xm by class (dashed lines: class means).", fig.height=3.4}
+df$Class <- factor(df$mg, labels = c("Weak", "Strong"))
+p1 <- ggdensity(df, x = "depth", add = "mean", rug = TRUE, color = "Class", fill = "Class",
+                palette = unname(pal), ggtheme = theme_hc(base_size = 10)) + xlim(0, 150)
+p2 <- ggdensity(df, x = "xm", add = "mean", rug = TRUE, color = "Class", fill = "Class",
+                palette = unname(pal), ggtheme = theme_hc(base_size = 10))
+p1 + p2 + plot_layout(guides = "collect") & theme(legend.position = "bottom")
+```
+
+The depth distributions of the two classes overlap strongly, but the strong earthquakes have a clearly heavier right tail. The density of `xm` shows two completely separated groups with the cut point at 5.
+
+## Correlation and multicollinearity
+
+```{r corr, fig.cap="Correlation matrix of the selected predictors.", fig.height=4.2}
+X <- df[, sel]
+cm <- cor(X); ord <- colnames(cm)
+cl <- melt(cm); names(cl) <- c("v1", "v2", "r")
+cl <- cl[as.integer(factor(cl$v1, levels = ord)) >= as.integer(factor(cl$v2, levels = ord)), ]
+cl$v1 <- factor(cl$v1, levels = rev(ord)); cl$v2 <- factor(cl$v2, levels = ord)
+ggplot(cl, aes(v2, v1, fill = r)) + geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", r), color = abs(r) > 0.6), size = 3) +
+  scale_color_manual(values = c("TRUE" = "white", "FALSE" = "grey15"), guide = "none") +
+  scale_fill_gradient2(low = "#3A6F8F", mid = "white", high = "#8B2F2F", limits = c(-1, 1)) +
+  coord_equal() + labs(x = NULL, y = NULL, fill = "r") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "right")
+```
+
+```{r vif}
+vif_vals <- vif(lm(mg ~ ., data = cbind(X, mg = df$mg)))
+kt(data.frame(Variable = names(vif_vals), VIF = fmt(vif_vals, 1)), "Variance inflation factors")
+```
+
+The variables `id`, `year` and `day_diff` are almost perfect copies of each other (r(`year`, `day_diff`) = 1.000, r(`id`, `year`) = 0.984), because all of them only code the date. Their variance inflation factors (about 35, 3764 and 3543) are far above the usual limit of 10. The magnitude measures are moderately correlated (VIF between 2.7 and 4.7), and `depth` is almost unrelated to the others (VIF 1.2). The consequence is that the coefficients of the three time variables cannot be estimated reliably in a regression model, although the predictions are hardly affected.
+
+# Methods
+
+## Logistic regression
+
+For a binary response $y_i \in \{0,1\}$ with probability $p_i = P(y_i = 1)$, the logistic regression model is
+
+$$\log\frac{p_i}{1-p_i} = \beta_0 + \beta_1 x_{i1} + \dots + \beta_k x_{ik}, \qquad p_i = \frac{1}{1 + e^{-\mathbf{x}_i^\top \boldsymbol\beta}} .$$
+
+The parameters are estimated by maximum likelihood, which maximises $\ell(\boldsymbol\beta) = \sum_i [y_i \log p_i + (1-y_i)\log(1-p_i)]$. The exponential of a coefficient, $e^{\beta_j}$, is the odds ratio for a one-unit increase of $x_j$. The significance of a coefficient is tested with the Wald statistic $z_j = \hat\beta_j / \mathrm{se}(\hat\beta_j)$, and the fit of the model is described by the deviance $D = -2\ell$ and by $AIC = 2k - 2\ln L$. If a linear combination of the predictors separates the two classes perfectly (*complete separation*), the likelihood has no finite maximum and the estimates and standard errors are meaningless.
+
+## Principal component analysis
+
+Principal component analysis (PCA) transforms the standardised predictors $\mathbf z$ into uncorrelated components $PC_j = \mathbf a_j^\top \mathbf z$, where $\mathbf a_j$ is the eigenvector belonging to the $j$-th largest eigenvalue $\lambda_j$ of the correlation matrix. The component $j$ explains the proportion $\lambda_j / \sum \lambda$ of the total variance. The number of components is chosen with the Kaiser rule ($\lambda_j > 1$), the scree plot and the cumulative variance (at least 90%). The retained components are used as predictors of a logistic regression, which also removes the multicollinearity problem.
+
+## Gradient descent
+
+For the logistic model the average cross-entropy loss is
+$$L(\mathbf w) = -\frac{1}{n}\sum_{i=1}^n\left[y_i\log p_i + (1-y_i)\log(1-p_i)\right], \qquad \nabla L(\mathbf w) = \frac{1}{n}\mathbf X^\top(\mathbf p - \mathbf y).$$
+Starting from $\mathbf w = \mathbf 0$ the weights are updated with $\mathbf w \leftarrow \mathbf w - \eta\,\nabla L(\mathbf w)$. Here the learning rate is $\eta = 0.1$ and the number of iterations is 5000.
+
+## Artificial neural network
+
+The network has the nine predictors as inputs, two hidden layers with 4 and 2 neurons (hyperbolic tangent activation) and one output neuron with the logistic activation:
+$$\hat p = \sigma\!\left(\mathbf w_3^\top \tanh\!\left(\mathbf W_2^\top \tanh\left(\mathbf W_1^\top \mathbf x\right)\right)\right).$$
+The weights are estimated by minimising the cross-entropy loss with a small $L_2$ penalty ($\lambda = 0.001$) using the BFGS algorithm; the best of five random starts is used.
+
+## Support vector machine
+
+The support vector machine finds the decision boundary with the largest margin. A radial basis function kernel $K(\mathbf x, \mathbf x') = \exp(-\gamma\lVert\mathbf x - \mathbf x'\rVert^2)$ is used. The cost $C$ (penalty of the margin violations) and $\gamma$ are selected by 5-fold cross-validation on the training data over the grid $C \in \{0.1, 1, 10, 100, 1000\}$ and $\gamma \in \{0.001, 0.01, 0.1, 0.5, 1, 2\}$.
+
+## Performance measures
+
+The strong earthquake (class 1) is the positive class and the cut-off is 0.5. With the numbers of true negatives (TN), false positives (FP), false negatives (FN) and true positives (TP) we use
+
+$$\text{Accuracy} = \frac{TP+TN}{n}, \quad \text{Error} = 1 - \text{Accuracy}, \quad \text{Specificity} = \frac{TN}{TN+FP}, \quad \text{Sensitivity} = \frac{TP}{TP+FN}.$$
+
+The area under the ROC curve (AUC) measures how well a method ranks the strong earthquakes above the weak ones, independently of the cut-off.
+
+# Results
+
+## Training and test data
+
+The data are divided into 80% training and 20% test data with a stratified random split (seed 412), so that both parts contain the same share of strong earthquakes. The same split is used for all methods. The predictors are standardised with the mean and the standard deviation of the training data.
+
+```{r split}
+set.seed(412)
+idx <- createDataPartition(df$mg, p = 0.8, list = FALSE)
+Xtr <- X[idx, ];  Xte <- X[-idx, ]
+ytr <- df$mg[idx]; yte <- df$mg[-idx]
+ctr <- colMeans(Xtr); sds <- apply(Xtr, 2, sd)
+Ztr <- scale(Xtr, ctr, sds); Zte <- scale(Xte, ctr, sds)
+kt(data.frame(Data = c("Training", "Test"), Earthquakes = c(length(ytr), length(yte)),
+              Strong = c(sum(ytr), sum(yte))), "Training and test data")
+```
+
+The test data contain only `r sum(yte)` strong earthquakes. A single misclassified strong earthquake changes the test sensitivity by about 14 percentage points, therefore the test results have to be interpreted with care.
+
+The following functions compute the performance measures and are used for all methods.
+
+```{r metrics}
+metrics <- function(truth, pred) {
+  pred <- if (is.factor(pred)) as.integer(as.character(pred)) else as.integer(pred)
+  tb <- table(factor(truth, levels = 0:1), factor(pred, levels = 0:1))
+  tn <- tb[1, 1]; fp <- tb[1, 2]; fn <- tb[2, 1]; tp <- tb[2, 2]
+  acc <- (tp + tn) / sum(tb)
+  c(Error = 1 - acc, Accuracy = acc, Specificity = tn / (tn + fp),
+    Sensitivity = tp / (tp + fn), TN = tn, FP = fp, FN = fn, TP = tp)
+}
+show_metrics <- function(ptr, pte, cap) {
+  m <- rbind(Train = metrics(ytr, ptr), Test = metrics(yte, pte))
+  kt(data.frame(Data = rownames(m), Error = fmt(m[, 1]), Accuracy = fmt(m[, 2]),
+                Specificity = fmt(m[, 3]), Sensitivity = fmt(m[, 4]),
+                TN = m[, 5], FP = m[, 6], FN = m[, 7], TP = m[, 8]), cap)
+}
+res <- list(); probs <- list()
+g <- function(k, s, w) fmt(unname(res[[k]][[s]][w]))      # helper for the text
+```
+
+## Logistic regression
+
+### All predictors
+
+```{r lr}
+trd <- data.frame(Ztr, mg = ytr)
+m1  <- suppressWarnings(glm(mg ~ ., data = trd, family = binomial))
+summary(m1)
+```
+
+The output shows the typical signs of complete separation: the estimates are huge (for example `r fmt(coef(m1)["xm"], 1)` for `xm`), the standard errors are in the thousands, all p-values are close to 1 and the residual deviance is practically zero. As shown in Section 2.1, the variable `xm` separates the classes perfectly (the smallest `xm` of the strong earthquakes is `r min(df$xm[df$mg == 1])`, the largest `xm` of the weak earthquakes is `r max(df$xm[df$mg == 0])`). Therefore these coefficients and p-values must not be interpreted as effects, and the odds ratios of this model are not reported. The model is nevertheless useful for classification.
+
+```{r lr2}
+p_tr <- fitted(m1)
+p_te <- predict(m1, newdata = data.frame(Zte), type = "response")
+probs$LR <- p_te
+res$LR <- list(tr = metrics(ytr, p_tr > .5), te = metrics(yte, p_te > .5))
+show_metrics(p_tr > .5, p_te > .5, "Logistic regression with all predictors")
+```
+
+The training data are classified without any error. On the test data the accuracy is `r g("LR","te","Accuracy")`, the specificity is `r g("LR","te","Specificity")` and the sensitivity is `r g("LR","te","Sensitivity")`: no false alarm occurs, but one of the seven strong earthquakes is missed.
+
+### Without the variable xm
+
+Because of the separation problem, the model is estimated again without `xm`. The remaining magnitude measures still determine `mg` (it is their maximum), but the model can now be estimated and interpreted.
+
+```{r lr3}
+sel2 <- setdiff(sel, "xm")
+trd2 <- data.frame(Ztr[, sel2], mg = ytr)
+m2   <- glm(mg ~ ., data = trd2, family = binomial)
+summary(m2)
+```
+
+All predictors are standardised, so the coefficients refer to a one standard deviation increase. `richter` is the only strongly significant variable (p = 0.0004), `depth` is positive and significant only at the 10% level (p = 0.071), and the remaining variables are not significant. The three time variables have very large standard errors (about 14.5 for `year` and `day_diff`), which is a result of the multicollinearity shown in Section 3.3. The model summary also gives the log-likelihood and the AIC:
+
+```{r lr3b}
+logLik(m2)
+AIC(m2)
+```
+
+**Odds ratios.** The odds ratios and their 95% Wald confidence intervals are
+
+```{r or}
+exp(cbind(OR = coef(m2), confint.default(m2)))
+```
+
+Holding the other predictors fixed, a one standard deviation increase of `richter` multiplies the odds of a strong earthquake by `r fmt(exp(coef(m2)["richter"]), 1)`, and the same increase of `depth` multiplies the odds by `r fmt(exp(coef(m2)["depth"]), 2)`. The confidence intervals of `id`, `year` and `day_diff` are extremely wide, so no meaningful odds ratio can be given for them.
+
+**Wald test.** The Wald statistic of a single coefficient is the squared ratio of the estimate and its standard error. It is computed manually and checked with the function `linearHypothesis` of the package `car`.
+
+```{r wald}
+b  <- coef(m2)["richter"]; se <- sqrt(vcov(m2)["richter", "richter"])
+c(X2 = unname((b / se)^2), p = unname(pchisq((b / se)^2, df = 1, lower.tail = FALSE)))
+linearHypothesis(m2, "richter = 0")
+# joint test: are the three time variables needed?
+linearHypothesis(m2, c("id = 0", "year = 0", "day_diff = 0"))
+```
+
+The hypothesis that the coefficient of `richter` is zero is rejected. The joint hypothesis that the three time variables have no effect is not rejected (the p-value is far above 0.05), so these variables do not add information once the magnitudes and the depth are in the model.
+
+**Analysis of deviance.** The full model is compared with the null model that contains only the intercept.
+
+```{r dev}
+null_model <- glm(mg ~ 1, data = trd2, family = binomial)
+anova(null_model, m2, test = "Chisq")
+```
+
+The residual deviance is much smaller than the null deviance and the likelihood ratio test is highly significant, so the predictors together explain the response.
+
+**Effect plot.** To visualise the model, the estimated probability of a strong earthquake is drawn as a function of the Richter magnitude for three different depths (the 10th, 50th and 90th percentile of the depth in the training data). All other predictors are held at their mean. Richter values below 3 are not shown, because the value 0 means that the Richter scale was not measured.
+
+```{r eff, fig.height=3.8, fig.cap="Estimated probability of a strong earthquake against the Richter magnitude for three depths (model without xm; other predictors at their mean; shaded area: 95% confidence band)."}
+rq <- seq(3, max(Xtr$richter), length.out = 100)
+dq <- quantile(Xtr$depth, c(0.1, 0.5, 0.9))
+pred_prob <- function(richter, depth) {
+  nd <- as.data.frame(matrix(0, length(richter), length(sel2), dimnames = list(NULL, sel2)))
+  nd$richter <- unname((richter - ctr["richter"]) / sds["richter"])
+  nd$depth   <- unname((depth - ctr["depth"]) / sds["depth"])
+  pr <- predict(m2, newdata = nd, type = "link", se.fit = TRUE)
+  data.frame(richter = richter, depth = depth, fit = plogis(pr$fit),
+             lo = plogis(pr$fit - 1.96 * pr$se.fit), hi = plogis(pr$fit + 1.96 * pr$se.fit))
+}
+dlab <- paste0(c("10th", "50th", "90th"), " percentile (", sprintf("%.1f", dq), " km)")
+grid <- do.call(rbind, lapply(1:3, function(i) cbind(pred_prob(rq, dq[i]), Depth = dlab[i])))
+cols3 <- c("#3A6F8F", "grey45", "#8B2F2F")
+ggplot(grid, aes(richter, fit, color = Depth, fill = Depth)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, color = NA) + geom_line(linewidth = 1) +
+  scale_color_manual(values = cols3) + scale_fill_manual(values = cols3) +
+  scale_y_continuous(limits = c(0, 1), labels = percent) + guides(fill = "none") +
+  labs(x = "Richter magnitude", y = "P(strong earthquake)", color = "Depth")
+```
+
+```{r eff2}
+tb <- expand.grid(Richter = c(4, 4.5, 5, 5.5), depth = dq)
+tb <- cbind(tb, p = pred_prob(tb$Richter, tb$depth)$fit)
+tw <- reshape(tb, idvar = "Richter", timevar = "depth", direction = "wide")
+names(tw) <- c("Richter", dlab)
+tw[-1] <- lapply(tw[-1], function(x) sprintf("%.3f", x))
+kt(tw, "Estimated probability of a strong earthquake (other predictors at their mean)")
+```
+
+The probability of a strong earthquake is very small as long as the Richter magnitude is below about 4.5 and then increases quickly: for a median-depth earthquake it is `r tw[[3]][tw$Richter == 4.5]` at magnitude 4.5, `r tw[[3]][tw$Richter == 5]` at magnitude 5 and `r tw[[3]][tw$Richter == 5.5]` at magnitude 5.5. At every magnitude, deeper earthquakes have a higher probability than shallow ones (the 90th percentile depth against the 10th percentile depth: `r tw[[4]][tw$Richter == 5]` against `r tw[[2]][tw$Richter == 5]` at magnitude 5), which agrees with the positive coefficient of `depth`, but the difference between the depths is much smaller than the effect of `richter`. The confidence band becomes wide for large magnitudes, because few earthquakes are available there. The remaining magnitude measures (`md`, `ms`, `mb`) and the time variables are not drawn: they are not significant, and the three time variables are almost identical, so the effect of one of them while the other two are held fixed is not meaningful.
+
+**Residual diagnostics.** The deviance residuals of the model without `xm` are used for the diagnostics.
+
+```{r diag, fig.height=6.2, fig.cap="Diagnostic plots of the deviance residuals (model without xm)."}
+dev_res <- residuals(m2, type = "deviance")
+par(mfrow = c(2, 2))
+plot(fitted(m2), dev_res, main = "Residuals vs Fitted", xlab = "Fitted probability",
+     ylab = "Deviance residuals", pch = 19, col = "#3A6F8F")
+abline(h = 0, col = "#8B2F2F", lwd = 2); abline(h = c(-2, 2), col = "grey40", lty = 2)
+plot(dev_res, type = "h", main = "Residual index plot", xlab = "Observation index",
+     ylab = "Deviance residuals", col = "#3A6F8F")
+abline(h = c(-2, 0, 2), col = c("grey40", "#8B2F2F", "grey40"), lty = c(2, 1, 2))
+qqnorm(dev_res, main = "Q-Q plot", pch = 19, col = "#3A6F8F"); qqline(dev_res, col = "#8B2F2F", lwd = 2)
+hist(dev_res, breaks = 25, col = "#3A6F8F", border = "white", main = "Histogram of residuals", xlab = "dev_res")
+par(mfrow = c(1, 1))
+```
+
+In the residuals-versus-fitted plot two bands are visible, one for the weak and one for the strong earthquakes, which is normal for a binary response. Most weak earthquakes have fitted probabilities and residuals close to zero (the histogram has a large peak near zero). The strong earthquakes to which the model gives a small probability have large positive residuals (up to about 5); these are the missed strong earthquakes and can be regarded as potential outliers. The Q-Q plot deviates strongly from the straight line, which is expected, because the deviance residuals of a binary response are not normally distributed.
+
+```{r lr3c}
+p_tr2 <- fitted(m2); p_te2 <- predict(m2, newdata = data.frame(Zte[, sel2]), type = "response")
+show_metrics(p_tr2 > .5, p_te2 > .5, "Logistic regression without xm")
+```
+
+Without `xm` the specificity is perfect, but the sensitivity is low (`r fmt(metrics(ytr, p_tr2 > .5)["Sensitivity"])` on the training and `r fmt(metrics(yte, p_te2 > .5)["Sensitivity"])` on the test data). The cut-off 0.5 is too high for such a rare class, and more than half of the strong earthquakes are missed.
+
+## Logistic regression on principal components
+
+```{r pca}
+pc  <- prcomp(Ztr)
+ev  <- pc$sdev^2
+cum <- cumsum(ev) / sum(ev)
+k_kaiser <- sum(ev > 1); k <- which(cum >= 0.90)[1]
+kt(data.frame(Component = paste0("PC", seq_along(ev)), Eigenvalue = fmt(ev, 3),
+              `% of variance` = sprintf("%.1f", 100 * ev / sum(ev)),
+              `Cumulative %` = sprintf("%.1f", 100 * cum), check.names = FALSE),
+   "Eigenvalues and explained variance")
+c(Kaiser = k_kaiser, Variance90 = k)
+```
+
+The Kaiser rule suggests `r k_kaiser` components (`r fmt(100 * cum[k_kaiser], 1)`% of the variance), whereas `r k` components are needed to explain at least 90% of the variance (`r fmt(100 * cum[k], 1)`%). The scree plot bends after the third and fourth component. Four components are retained.
+
+```{r scree, fig.cap="Scree plot and cumulative explained variance.", fig.height=3.4}
+g1 <- fviz_eig(pc, choice = "eigenvalue", addlabels = TRUE, ncp = 9, barfill = "#3A6F8F",
+               barcolor = "#3A6F8F", linecolor = "#8B2F2F", ggtheme = theme_hc(base_size = 10), main = "") +
+  geom_hline(yintercept = 1, linetype = "dashed") + labs(x = "Component", y = "Eigenvalue")
+dc <- data.frame(PC = seq_along(ev), cum = 100 * cum)
+g2 <- ggplot(dc, aes(PC, cum)) + geom_line(color = "#3A6F8F", linewidth = 0.9) +
+  geom_point(color = "#3A6F8F", size = 2.2) + geom_hline(yintercept = 90, linetype = "dashed") +
+  scale_x_continuous(breaks = dc$PC) + labs(x = "Component", y = "Cumulative % of variance")
+g1 + g2
+```
+
+```{r load, fig.cap="Loadings of the four retained components.", fig.height=3.6}
+L <- melt(pc$rotation[, 1:k]); names(L) <- c("Variable", "PC", "Loading")
+L$Variable <- factor(L$Variable, levels = rev(rownames(pc$rotation)))
+ggplot(L, aes(PC, Variable, fill = Loading)) + geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Loading)), size = 3.2) +
+  scale_fill_gradient2(low = "#3A6F8F", mid = "white", high = "#8B2F2F", limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL) + theme(legend.position = "right")
+```
+
+The first component (`r fmt(100 * ev[1] / sum(ev), 1)`% of the variance) is a contrast between the date variables (`id`, `year`, `day_diff`) and the magnitude variables (`xm`, `ms`, `mb`). The second component is mainly `richter` and `xm`, the third is `md`, and the fourth is almost only `depth` (loading 0.87).
+
+```{r biplot, fig.cap="Biplot of the first two principal components (training data) with 95% ellipses of the two classes.", fig.height=4.8}
+fviz_pca_biplot(pc, geom.ind = "point", habillage = factor(ytr, labels = c("Weak", "Strong")),
+                addEllipses = TRUE, ellipse.level = 0.95, palette = unname(pal), label = "var",
+                col.var = "grey20", repel = TRUE, pointsize = 1.6, title = "",
+                ggtheme = theme_hc(base_size = 10)) + theme(legend.position = "bottom")
+```
+
+The strong earthquakes are found in the lower right part of the plane, in the direction of the arrows of `xm`, `ms`, `mb` and `richter`, and the date variables point to the opposite side. The two ellipses overlap only partly, but the classes are not completely separated in two dimensions.
+
+```{r pcabox, fig.cap="Scores of the four retained components by class (Wilcoxon test).", fig.height=3.4}
+S <- as.data.frame(pc$x[, 1:k]); S$Class <- factor(ytr, labels = c("Weak", "Strong"))
+B <- melt(S, id.vars = "Class")
+ggboxplot(B, x = "Class", y = "value", fill = "Class", palette = unname(pal), facet.by = "variable",
+          nrow = 1, add = "jitter", add.params = list(size = 0.6, alpha = 0.3), outlier.shape = NA,
+          scales = "free_y", ggtheme = theme_hc(base_size = 10)) +
+  stat_compare_means(method = "wilcox.test", label = "p.format", label.x = 1.2, size = 3) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  labs(x = NULL, y = "Component score") + theme(legend.position = "none")
+```
+
+The first two components separate the classes best (the median of PC1 is about 4.8 for the strong and $-0.6$ for the weak earthquakes). The difference is also significant for PC3 and PC4, so the first four components are kept.
+
+```{r pcalr}
+Ptr <- data.frame(pc$x[, 1:k], mg = ytr)
+Pte <- data.frame(predict(pc, Zte)[, 1:k])
+m3  <- glm(mg ~ ., data = Ptr, family = binomial)
+summary(m3)
+p_tr <- fitted(m3); p_te <- predict(m3, newdata = Pte, type = "response")
+probs$PCA <- p_te
+res$PCA <- list(tr = metrics(ytr, p_tr > .5), te = metrics(yte, p_te > .5))
+show_metrics(p_tr > .5, p_te > .5, "Logistic regression on four principal components")
+```
+
+PC1, PC2 and PC4 are significant, PC3 is not. The model is numerically stable, since the separation problem does not occur. The test accuracy is `r g("PCA","te","Accuracy")` (error `r g("PCA","te","Error")`), the specificity is `r g("PCA","te","Specificity")` and the sensitivity is `r g("PCA","te","Sensitivity")`: six weak earthquakes are classified as strong and one strong earthquake is missed. The result is slightly worse than that of the ordinary logistic regression, because the components mix `xm` with the other variables and the sharp rule $xm \ge 5$ is blurred.
+
+## Gradient descent
+
+```{r gd}
+sigmoid <- function(z) 1 / (1 + exp(-pmax(pmin(z, 500), -500)))
+gd_fit <- function(Z, y, lr = 0.1, iters = 5000) {
+  A <- cbind(1, Z); w <- rep(0, ncol(A)); hist <- numeric(iters)
+  for (i in 1:iters) {
+    p <- sigmoid(A %*% w)
+    hist[i] <- -mean(y * log(p + 1e-12) + (1 - y) * log(1 - p + 1e-12))
+    w <- w - lr * crossprod(A, p - y) / length(y)
+  }
+  list(w = drop(w), loss = hist)
+}
+gd <- gd_fit(Ztr, ytr)
+round(setNames(gd$w, c("Intercept", sel)), 4)
+c(first = gd$loss[1], last = tail(gd$loss, 1))
+```
+
+```{r gdplot, fig.cap="Gradient descent: loss against iteration (left) and estimated weights (right).", fig.height=3.5}
+dl <- data.frame(it = seq_along(gd$loss), loss = gd$loss)
+q1 <- ggplot(dl, aes(it, loss)) + geom_line(color = "#3A6F8F", linewidth = 0.9) +
+  labs(x = "Iteration", y = "Cross-entropy loss")
+wd <- data.frame(Term = factor(sel, levels = rev(sel)), w = gd$w[-1])
+q2 <- ggplot(wd, aes(w, Term, color = w > 0)) + geom_vline(xintercept = 0, color = "grey50") +
+  geom_segment(aes(x = 0, xend = w, yend = Term), linewidth = 1) + geom_point(size = 3) +
+  scale_color_manual(values = c("TRUE" = "#8B2F2F", "FALSE" = "#3A6F8F"), guide = "none") +
+  labs(x = "Weight (standardised predictors)", y = NULL)
+q1 + q2
+```
+
+```{r gd2}
+p_tr <- sigmoid(cbind(1, Ztr) %*% gd$w); p_te <- sigmoid(cbind(1, Zte) %*% gd$w)
+probs$GD <- drop(p_te)
+res$GD <- list(tr = metrics(ytr, p_tr > .5), te = metrics(yte, p_te > .5))
+show_metrics(p_tr > .5, p_te > .5, "Gradient descent")
+```
+
+The loss decreases smoothly from 0.6931 ($= \ln 2$, the value for $\mathbf w = \mathbf 0$) to `r fmt(tail(gd$loss, 1))`, so the algorithm converges with the chosen learning rate. In contrast to the maximum likelihood fit in Section 5.2.1, gradient descent with a fixed number of steps stops before the weights explode, and the weights are finite: `xm` has by far the largest weight (`r fmt(gd$w[1 + match("xm", sel)], 2)`), followed by `depth` (`r fmt(gd$w[1 + match("depth", sel)], 2)`). The test accuracy is `r g("GD","te","Accuracy")`, the specificity is `r g("GD","te","Specificity")` and the sensitivity is `r g("GD","te","Sensitivity")`: all seven strong earthquakes are detected, with one false alarm.
+
+## Artificial neural network
+
+The package `neuralnet` is not available in the computing environment, and the package `nnet` can fit only one hidden layer. For this reason the network with two hidden layers (4 and 2 neurons) was coded directly and trained with `optim` (BFGS).
+
+```{r ann}
+ann_forward <- function(theta, X, h = c(4, 2)) {
+  p <- ncol(X); n1 <- (p + 1) * h[1]; n2 <- (h[1] + 1) * h[2]
+  W1 <- matrix(theta[1:n1], p + 1, h[1])
+  W2 <- matrix(theta[n1 + 1:n2], h[1] + 1, h[2])
+  W3 <- theta[n1 + n2 + 1:(h[2] + 1)]
+  H1 <- tanh(cbind(1, X) %*% W1); H2 <- tanh(cbind(1, H1) %*% W2)
+  drop(sigmoid(cbind(1, H2) %*% W3))
+}
+ann_loss <- function(theta, X, y, lambda = 1e-3) {
+  p <- ann_forward(theta, X)
+  -mean(y * log(p + 1e-12) + (1 - y) * log(1 - p + 1e-12)) + lambda * sum(theta^2) / 2
+}
+ann_fit <- function(Z, y, restarts = 5) {
+  npar <- (ncol(Z) + 1) * 4 + 5 * 2 + 3; best <- NULL
+  for (r in 1:restarts) {
+    o <- optim(rnorm(npar, 0, 0.5), ann_loss, X = Z, y = y, method = "BFGS", control = list(maxit = 1000))
+    if (is.null(best) || o$value < best$value) best <- o
+  }
+  best
+}
+set.seed(412)
+nn <- ann_fit(Ztr, ytr)
+c(final_loss = nn$value, convergence = nn$convergence)
+p_tr <- ann_forward(nn$par, Ztr); p_te <- ann_forward(nn$par, Zte)
+probs$ANN <- p_te
+res$ANN <- list(tr = metrics(ytr, p_tr > .5), te = metrics(yte, p_te > .5))
+show_metrics(p_tr > .5, p_te > .5, "Artificial neural network (4-2)")
+```
+
+The optimiser converged (code 0). The network classifies the training data perfectly, and on the test data the accuracy is `r g("ANN","te","Accuracy")` (error `r g("ANN","te","Error")`), with two false alarms (specificity `r g("ANN","te","Specificity")`) and one missed strong earthquake (sensitivity `r g("ANN","te","Sensitivity")`). The perfect training result together with the larger test error indicates a slight overfitting, which is typical for a flexible model that is trained with only 28 strong earthquakes.
+
+## Support vector machine
+
+```{r svm}
+set.seed(412)
+tn <- tune.svm(x = Ztr, y = factor(ytr), gamma = c(0.001, 0.01, 0.1, 0.5, 1, 2),
+               cost = c(0.1, 1, 10, 100, 1000), tunecontrol = tune.control(cross = 5))
+tn$best.parameters
+round(1 - tn$best.performance, 4)
+fit <- tn$best.model
+fit$tot.nSV
+```
+
+```{r svmplot, fig.cap="Cross-validated accuracy of the SVM for each (cost, gamma) combination. The frame marks the selected combination.", fig.height=3.6}
+pf <- tn$performances; pf$acc <- 1 - pf$error
+pf$best <- pf$cost == tn$best.parameters$cost & pf$gamma == tn$best.parameters$gamma
+ggplot(pf, aes(factor(gamma), factor(cost), fill = acc)) + geom_tile(color = "white") +
+  geom_tile(data = pf[pf$best, ], fill = NA, color = "#8B2F2F", linewidth = 1.3) +
+  geom_text(aes(label = sprintf("%.3f", acc)), size = 3, color = "grey10") +
+  scale_fill_gradient(low = "white", high = "#3A6F8F") +
+  labs(x = "gamma", y = "cost", fill = "CV accuracy") + theme(legend.position = "right")
+```
+
+```{r svm2}
+pr_tr <- predict(fit, Ztr); pr_te <- predict(fit, Zte, decision.values = TRUE)
+probs$SVM <- as.numeric(attr(pr_te, "decision.values"))
+res$SVM <- list(tr = metrics(ytr, pr_tr), te = metrics(yte, pr_te))
+show_metrics(pr_tr, pr_te, "Support vector machine (RBF kernel)")
+```
+
+The cross-validation selects cost = `r tn$best.parameters$cost` and gamma = `r tn$best.parameters$gamma` with a cross-validated accuracy of `r fmt(1 - tn$best.performance)`. A very small cost (0.1) gives only 0.947, which is the share of the weak earthquakes (every observation is classified as weak), and a large gamma ($\ge 1$) reduces the accuracy because the boundary becomes too flexible. The best combination lies in a wide region of similarly good values. Only `r fit$tot.nSV` of the `r length(ytr)` training observations are support vectors. The test accuracy is `r g("SVM","te","Accuracy")`, with one false alarm and one missed strong earthquake.
+
+## Comparison of the methods
+
+```{r compare}
+nm <- c(LR = "Logistic regression", PCA = "PCA logistic regression", GD = "Gradient descent",
+        ANN = "Neural network (4-2)", SVM = "SVM (RBF, tuned)")
+auc_v <- sapply(names(nm), function(k) as.numeric(auc(roc(yte, probs[[k]], quiet = TRUE))))
+cmp <- data.frame(Method = nm,
+                  `Train acc.` = sapply(res, function(r) fmt(r$tr["Accuracy"])),
+                  `Test acc.`  = sapply(res, function(r) fmt(r$te["Accuracy"])),
+                  `Test error` = sapply(res, function(r) fmt(r$te["Error"])),
+                  Specificity  = sapply(res, function(r) fmt(r$te["Specificity"])),
+                  Sensitivity  = sapply(res, function(r) fmt(r$te["Sensitivity"])),
+                  AUC = fmt(auc_v), check.names = FALSE)
+kt(cmp, "Comparison of the five methods (all predictors)")
+```
+
+```{r barplot, fig.cap="Accuracy, specificity and sensitivity of the five methods.", fig.height=4.4}
+short <- c(LR = "Logistic", PCA = "PCA-Logistic", GD = "Gradient descent", ANN = "ANN (4-2)", SVM = "SVM")
+bar_df <- function(rs) {
+  m <- c("Accuracy", "Specificity", "Sensitivity")
+  do.call(rbind, lapply(names(rs), function(k) rbind(
+    data.frame(Method = short[k], Data = "Train", Measure = m, Value = rs[[k]]$tr[m]),
+    data.frame(Method = short[k], Data = "Test",  Measure = m, Value = rs[[k]]$te[m]))))
+}
+bp <- bar_df(res); bp$Data <- factor(bp$Data, levels = c("Train", "Test")); bp$Method <- factor(bp$Method, levels = short)
+ggplot(bp, aes(Method, Value, fill = Measure)) + geom_col(position = position_dodge(0.85), width = 0.8, alpha = 0.9) +
+  geom_text(aes(label = sprintf("%.2f", Value)), position = position_dodge(0.85), vjust = -0.4, size = 2.5) +
+  facet_wrap(~Data, ncol = 1) + scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.25)) +
+  scale_fill_manual(values = c(Accuracy = "#3A6F8F", Specificity = "#9DB8C8", Sensitivity = "#8B2F2F")) +
+  labs(x = NULL, y = NULL, fill = NULL)
+```
+
+```{r cm, fig.cap="Confusion matrices on the test data.", fig.height=2.7}
+cmd <- do.call(rbind, lapply(names(res), function(k) { m <- res[[k]]$te
+  data.frame(Method = factor(short[k], levels = short),
+             Actual = factor(c("Weak", "Weak", "Strong", "Strong"), levels = c("Weak", "Strong")),
+             Predicted = factor(c("Weak", "Strong", "Weak", "Strong"), levels = c("Weak", "Strong")),
+             n = m[c("TN", "FP", "FN", "TP")]) }))
+cmd$ok <- as.character(cmd$Actual) == as.character(cmd$Predicted)
+ggplot(cmd, aes(Predicted, Actual, fill = ok, alpha = n)) + geom_tile(color = "white") +
+  geom_text(aes(label = n), alpha = 1, size = 4, fontface = "bold") +
+  scale_fill_manual(values = c("TRUE" = "#3A6F8F", "FALSE" = "#8B2F2F"), guide = "none") +
+  scale_alpha_continuous(range = c(0.15, 0.9), trans = "sqrt", guide = "none") +
+  scale_y_discrete(limits = rev) + facet_wrap(~Method, nrow = 1) + coord_equal() +
+  theme(strip.text = element_text(size = 8))
+```
+
+```{r roc, fig.cap="ROC curves on the test data.", fig.height=4.2}
+rocs <- lapply(names(res), function(k) roc(yte, probs[[k]], quiet = TRUE))
+names(rocs) <- sprintf("%s (AUC = %.3f)", short, auc_v)
+ggroc(rocs, legacy.axes = TRUE, linewidth = 1) + geom_abline(linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = c("#3A6F8F", "#C99A2E", "#2E7D5B", "#8B2F2F", "#7A5C99")) +
+  coord_equal() + labs(x = "1 - Specificity", y = "Sensitivity", color = NULL) +
+  guides(color = guide_legend(nrow = 2))
+```
+
+For a more detailed output of the best method on the test data, the function `confusionMatrix` of the package `caret` is used.
+
+```{r caret}
+confusionMatrix(data = factor(as.integer(probs$GD > .5), levels = 0:1),
+                reference = factor(yte, levels = 0:1), positive = "1")
+```
+
+All five methods classify the earthquakes very accurately (test accuracy between `r fmt(min(sapply(res, function(r) r$te["Accuracy"])), 3)` and `r fmt(max(sapply(res, function(r) r$te["Accuracy"])), 3)`), because `xm` defines the response. Gradient descent and the ordinary logistic regression have the best test accuracy (one error each), followed by the SVM (2 errors), the neural network (3 errors) and the PCA logistic regression (7 errors). The sensitivity is 0.857 for all methods except gradient descent, which detects all seven strong earthquakes. These differences correspond to only 1 to 7 of the 133 test earthquakes and the test data contain only seven strong events, so they are not statistically meaningful. The ROC curves of the PCA, gradient descent, neural network and SVM models are all close to the upper left corner (AUC between 0.988 and 1.000), which means that the predicted probabilities rank the strong earthquakes above the weak ones almost perfectly. The AUC of the ordinary logistic regression is lower (`r fmt(auc_v["LR"], 3)`), because under complete separation nearly all fitted probabilities are exactly 0 or 1 and the ranking has many ties; this is another consequence of the separation problem. Considering the training and the test results together, gradient descent and the SVM are the most reliable methods.
+
+## All methods without the variable xm
+
+To find out how the methods behave when the variable that defines the response is not available, all five methods are applied again to the eight predictors without `xm`, with the same split.
+
+```{r sens}
+set.seed(412)
+run_all <- function(vars) {
+  A <- Xtr[, vars]; Bm <- Xte[, vars]
+  Za <- scale(A, colMeans(A), apply(A, 2, sd)); Zb <- scale(Bm, colMeans(A), apply(A, 2, sd))
+  out <- list()
+  f1 <- glm(mg ~ ., data = data.frame(Za, mg = ytr), family = binomial)
+  out$LR <- list(tr = metrics(ytr, fitted(f1) > .5), te = metrics(yte, predict(f1, data.frame(Zb), type = "response") > .5))
+  p  <- prcomp(Za); kk <- which(cumsum(p$sdev^2) / sum(p$sdev^2) >= .9)[1]
+  f2 <- glm(mg ~ ., data = data.frame(p$x[, 1:kk], mg = ytr), family = binomial)
+  out$PCA <- list(tr = metrics(ytr, fitted(f2) > .5),
+                  te = metrics(yte, predict(f2, data.frame(predict(p, Zb)[, 1:kk]), type = "response") > .5))
+  gg <- gd_fit(Za, ytr)
+  out$GD <- list(tr = metrics(ytr, sigmoid(cbind(1, Za) %*% gg$w) > .5), te = metrics(yte, sigmoid(cbind(1, Zb) %*% gg$w) > .5))
+  n  <- ann_fit(Za, ytr)
+  out$ANN <- list(tr = metrics(ytr, ann_forward(n$par, Za) > .5), te = metrics(yte, ann_forward(n$par, Zb) > .5))
+  t  <- tune.svm(x = Za, y = factor(ytr), gamma = c(0.001, 0.01, 0.1, 0.5, 1, 2),
+                 cost = c(0.1, 1, 10, 100, 1000), tunecontrol = tune.control(cross = 5))
+  out$SVM <- list(tr = metrics(ytr, predict(t$best.model, Za)), te = metrics(yte, predict(t$best.model, Zb)))
+  out
+}
+res2 <- run_all(sel2)
+cmp2 <- data.frame(Method = nm,
+                   `Train acc.`  = sapply(res2, function(r) fmt(r$tr["Accuracy"])),
+                   `Train sens.` = sapply(res2, function(r) fmt(r$tr["Sensitivity"])),
+                   `Test acc.`   = sapply(res2, function(r) fmt(r$te["Accuracy"])),
+                   Specificity   = sapply(res2, function(r) fmt(r$te["Specificity"])),
+                   Sensitivity   = sapply(res2, function(r) fmt(r$te["Sensitivity"])), check.names = FALSE)
+kt(cmp2, "Comparison of the five methods without xm")
+```
+
+```{r barplot2, fig.cap="Accuracy, specificity and sensitivity of the five methods without xm.", fig.height=4.4}
+bp2 <- bar_df(res2); bp2$Data <- factor(bp2$Data, levels = c("Train", "Test")); bp2$Method <- factor(bp2$Method, levels = short)
+ggplot(bp2, aes(Method, Value, fill = Measure)) + geom_col(position = position_dodge(0.85), width = 0.8, alpha = 0.9) +
+  geom_text(aes(label = sprintf("%.2f", Value)), position = position_dodge(0.85), vjust = -0.4, size = 2.5) +
+  facet_wrap(~Data, ncol = 1) + scale_y_continuous(limits = c(0, 1.1), breaks = seq(0, 1, 0.25)) +
+  scale_fill_manual(values = c(Accuracy = "#3A6F8F", Specificity = "#9DB8C8", Sensitivity = "#8B2F2F")) +
+  labs(x = NULL, y = NULL, fill = NULL)
+```
+
+Without `xm` the problem is much harder. The three linear methods keep a high accuracy (0.947 to 0.970), but this is almost entirely the effect of the 94.7% share of weak earthquakes: their test sensitivity is only 0.43 for the logistic regression and gradient descent, and it is 0 for the PCA logistic regression, which classifies every test earthquake as weak (its accuracy equals the base rate 0.947). The training sensitivities of the linear methods are also low (0.39 to 0.46). The non-linear methods find the strong earthquakes much better: the neural network has a training sensitivity of 1.0 and a test sensitivity of 0.857, and the SVM has the best test accuracy (0.9925) with a specificity of 1.0 and a sensitivity of 0.857. This suggests that the relationship between the remaining magnitude measures and `mg` is non-linear, so that flexible methods are more useful when `xm` is not available. Since there are only 35 strong earthquakes, this conclusion should be confirmed with cross-validation or with more data.
+
+# Conclusion
+
+Five classification methods were applied to the Muğla earthquake data to predict whether an earthquake is strong. The main findings are:
+
+1. The response `mg` is defined from `xm`, the maximum of the five magnitude measures. Therefore all methods reach a test accuracy above 0.94 when `xm` is used, and the ordinary logistic regression suffers from complete separation, so that its coefficients cannot be interpreted.
+2. The three time variables `id`, `year` and `day_diff` are almost identical (VIF above 3000). They do not add information to the model without `xm`, and the PCA removes this problem.
+3. When all predictors are used, gradient descent (test accuracy 0.9925, sensitivity 1.0) and the SVM (0.985) are the most reliable methods, and the PCA logistic regression is the weakest (0.947). The differences correspond to only a few earthquakes of a test set with seven strong events.
+4. When `xm` is removed, `richter` is the only strongly significant predictor in the logistic model (odds ratio about 68 per standard deviation). The linear methods then miss most strong earthquakes (sensitivity at most 0.43), while the neural network and the SVM still detect 85.7% of them.
+
+The study has some limitations. In `md`, `richter`, `ms` and `mb` the value 0 means "not measured"; these zeros were used as they are given in the data in all models. The class of strong earthquakes is rare, the test data contain only seven of them, and all results depend on one random split. Repeated splits or cross-validation of all methods, and a comparison of different cut-off values for the imbalanced classes, would give more stable conclusions.
