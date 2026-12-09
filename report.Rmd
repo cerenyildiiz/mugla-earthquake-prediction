@@ -1,4 +1,5 @@
 ---
+author: Ceren Yildiz
 title: "Predicting the Earthquake Magnitude Class in Muğla: Logistic Regression, PCA, Gradient Descent, Artificial Neural Network and Support Vector Machine"
 date: "`r format(Sys.Date(), '%d %B %Y')`"
 output:
